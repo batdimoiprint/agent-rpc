@@ -1,0 +1,12 @@
+[Unit]
+Description=agent-rpc: privacy-first Discord presence for coding agents
+After=graphical-session.target
+
+[Service]
+ExecStart=/usr/bin/python3 -I %h/.agents/scripts/agent-rpc run
+Restart=on-failure
+RestartSec=10
+Nice=10
+
+[Install]
+WantedBy=default.target

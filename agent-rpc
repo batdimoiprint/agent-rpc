@@ -1,0 +1,353 @@
+#!/usr/bin/python3 -I
+"""agent-rpc: privacy-first Discord Rich Presence for coding agents.
+
+Shows only WHICH agent is active: Claude Code, Codex, Antigravity, or
+Orchestrating (an interactive agent driving subagents/workers). Never sends
+paths, project names, profiles, branches, args, models or file names.
+
+Detection (polls /proc every POLL seconds, stdlib only; agents whose
+environment has AGENT_RPC_IGNORE=1, such as agent-bench runs, are skipped):
+  - claude / codex / agy-* processes with a controlling TTY = interactive agents
+  - headless agents (claude -p, codex exec, agy -p, e.g. `sub` workers) or a
+    Claude native subagent marker (SubagentStart/SubagentStop hook writes
+    ~/.cache/agent-rpc/sub/*) while an interactive agent runs = Orchestrating
+  - several interactive agents: the one you typed into last wins (atime of its
+    TTY on fd 0 moves only on input; mtime churns with redraws, so unused)
+
+Usage:
+  agent-rpc run            daemon (systemd user unit agent-rpc.service)
+  agent-rpc status         print what would be shown right now (no Discord)
+  agent-rpc hook start|stop   Claude SubagentStart/SubagentStop hook (stdin JSON)
+
+Config: ~/.config/agent-rpc/config.json
+  {"client_ids": {"claude": "...", "codex": "...", "antigravity": "...",
+                  "orchestrating": "..."}}
+Payload log (exactly what goes to Discord): ~/.cache/agent-rpc/payload.log
+"""
+import json, os, socket, struct, sys, time, uuid
+
+HOME = os.path.expanduser("~")
+CONF = os.path.join(os.environ.get("XDG_CONFIG_HOME", HOME + "/.config"), "agent-rpc/config.json")
+CACHE = os.path.join(os.environ.get("XDG_CACHE_HOME", HOME + "/.cache"), "agent-rpc")
+SUBDIR = os.path.join(CACHE, "sub")
+LOG = os.path.join(CACHE, "payload.log")
+POLL = 5
+SUB_TTL = 2 * 3600  # ignore subagent markers older than this (missed Stop)
+LABEL = {"claude": "Claude Code", "codex": "Codex", "antigravity": "Antigravity",
+         "orchestrating": "Orchestrating"}
+EXCLUDE_SUBCMDS = {"app-server", "mcp", "mcp-server", "daemon"}  # exact argv[1]
+EXCLUDE_FLAGS = {"--chrome-native-host"}  # exact flag anywhere
+CLK = os.sysconf("SC_CLK_TCK")
+BOOT = next(float(l.split()[1]) for l in open("/proc/stat") if l.startswith("btime"))
+
+
+# ---------- process scan ----------
+def kind_of(comm, argv):
+    if comm == "claude":
+        k = "claude"
+    elif comm == "codex":
+        k = "codex"
+    elif comm.startswith("agy"):
+        k = "antigravity"
+    else:
+        return None
+    if (len(argv) > 1 and argv[1] in EXCLUDE_SUBCMDS) or EXCLUDE_FLAGS.intersection(argv):
+        return None
+    return k
+
+
+def headless(kind, argv):
+    a = argv[1:]
+    if "-p" in a or "--print" in a:
+        return True
+    return kind == "codex" and bool(a) and a[0] in ("exec", "e")
+
+
+def ignored(pid):
+    """Agents started with AGENT_RPC_IGNORE=1 (e.g. agent-bench runs) are invisible."""
+    try:
+        with open(f"/proc/{pid}/environ", "rb") as f:
+            return b"AGENT_RPC_IGNORE=1" in f.read().split(b"\0")
+    except OSError:
+        return False
+
+
+def scan():
+    procs = {}
+    for pid in os.listdir("/proc"):
+        if not pid.isdigit():
+            continue
+        try:
+            with open(f"/proc/{pid}/stat") as f:
+                st = f.read()
+            with open(f"/proc/{pid}/cmdline", "rb") as f:
+                argv = [x.decode(errors="replace") for x in f.read().split(b"\0") if x]
+        except OSError:
+            continue
+        comm = st[st.index("(") + 1:st.rindex(")")]
+        rest = st[st.rindex(")") + 2:].split()
+        procs[int(pid)] = {
+            "comm": comm, "argv": argv, "ppid": int(rest[1]), "tty": int(rest[4]),
+            "cpu": int(rest[11]) + int(rest[12]), "start": BOOT + int(rest[19]) / CLK,
+        }
+    agents = {}
+    for pid, p in procs.items():
+        k = kind_of(p["comm"], p["argv"])
+        if k and not ignored(pid):
+            agents[pid] = dict(p, kind=k, headless=headless(k, p["argv"]))
+    for pid, a in agents.items():  # agent ancestor of a different kind => worker
+        a["lead"] = None
+        q, qpid, seen = procs.get(a["ppid"]), a["ppid"], 0
+        while q and seen < 64:
+            pk = kind_of(q["comm"], q["argv"])
+            if pk and pk != a["kind"]:
+                a["lead"] = qpid
+                break
+            qpid = q["ppid"]
+            q, seen = procs.get(qpid), seen + 1
+    return agents
+
+
+def tty_input_time(pid):
+    try:
+        return os.stat(f"/proc/{pid}/fd/0").st_atime
+    except OSError:
+        return 0
+
+
+def native_subagents():
+    """{owning claude pid: marker count}; drops markers of dead or stale owners."""
+    owners, now = {}, time.time()
+    try:
+        names = os.listdir(SUBDIR)
+    except FileNotFoundError:
+        return owners
+    for f in names:
+        p = os.path.join(SUBDIR, f)
+        try:
+            with open(p) as fh:
+                owner = int(fh.read().strip() or 0)
+            if now - os.path.getmtime(p) > SUB_TTL or not owner or not os.path.exists(f"/proc/{owner}"):
+                os.unlink(p)
+                continue
+            owners[owner] = owners.get(owner, 0) + 1
+        except (OSError, ValueError):
+            pass
+    return owners
+
+
+class Picker:
+    def __init__(self):
+        self.last = None
+
+    def pick(self):
+        agents = scan()
+        inter = {p: a for p, a in agents.items() if a["tty"] and not a["headless"] and not a["lead"]}
+        if not inter:
+            self.last = None
+            return None
+        # the agent you typed into most recently (ties: newest process)
+        cur = max(inter, key=lambda p: (tty_input_time(p), inter[p]["start"]))
+        self.last = cur
+        a = inter[cur]
+        # workers: spawned by an agent (lead known) or headless without one
+        # (`sub` runs them under tmux, so they are credited to the current agent)
+        workers = [w for w in agents.values() if w["lead"] or w["headless"]]
+        subs = native_subagents()
+        mine = [w for w in workers if w["lead"] in (cur, None)]
+        if mine or subs.get(cur):
+            names = sorted({LABEL[w["kind"]] for w in mine})
+            if subs.get(cur):
+                names.append("subagents")
+            return ("orchestrating", int(a["start"]), f"{LABEL[a['kind']]} → {', '.join(names)}")
+        return (a["kind"], int(a["start"]), None)
+
+
+# ---------- Discord IPC ----------
+class Discord:
+    def __init__(self):
+        self.sock, self.cid = None, None
+
+    def _send(self, op, payload):
+        data = json.dumps(payload).encode()
+        self.sock.sendall(struct.pack("<II", op, len(data)) + data)
+
+    def _recv(self):
+        hdr = b""
+        while len(hdr) < 8:
+            chunk = self.sock.recv(8 - len(hdr))
+            if not chunk:
+                raise ConnectionError("discord closed")
+            hdr += chunk
+        op, n = struct.unpack("<II", hdr)
+        body = b""
+        while len(body) < n:
+            chunk = self.sock.recv(n - len(body))
+            if not chunk:
+                raise ConnectionError("discord closed")
+            body += chunk
+        return op, json.loads(body or b"{}")
+
+    def close(self):
+        if self.sock:
+            try:
+                self.sock.close()
+            except OSError:
+                pass
+        self.sock, self.cid = None, None
+
+    def connect(self, cid):
+        if self.sock and self.cid == cid:
+            return
+        self.close()
+        base = os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
+        dirs = [base, base + "/app/com.discordapp.Discord", base + "/snap.discord", "/tmp"]
+        for d in dirs:
+            for i in range(10):
+                path = f"{d}/discord-ipc-{i}"
+                if not os.path.exists(path):
+                    continue
+                s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                s.settimeout(5)
+                try:
+                    s.connect(path)
+                    self.sock = s
+                    self._send(0, {"v": 1, "client_id": cid})
+                    op, msg = self._recv()
+                    if msg.get("evt") == "READY":
+                        self.cid = cid
+                        return
+                    raise ConnectionError(f"handshake: {msg}")
+                except OSError:
+                    s.close()
+                    self.sock = None
+        raise ConnectionError("no discord ipc socket")
+
+    def set_activity(self, activity):
+        payload = {"cmd": "SET_ACTIVITY", "args": {"pid": os.getpid(), "activity": activity},
+                   "nonce": str(uuid.uuid4())}
+        self._send(1, payload)
+        op, msg = self._recv()
+        if msg.get("evt") == "ERROR":
+            raise ConnectionError(f"set_activity: {msg.get('data')}")
+        return payload
+
+
+def log(line):
+    os.makedirs(CACHE, exist_ok=True)
+    with open(LOG, "a") as f:
+        f.write(time.strftime("%F %T ") + line + "\n")
+    try:
+        if os.path.getsize(LOG) > 1_000_000:
+            os.replace(LOG, LOG + ".1")
+    except OSError:
+        pass
+
+
+_ICONS = {}
+
+
+def app_icon_url(cid):
+    """Public CDN URL of the Discord app's own icon (cached; None on failure).
+    Sent as large_image because web/mobile clients show "?" without one."""
+    if cid not in _ICONS:
+        import urllib.request
+        try:
+            req = urllib.request.Request(f"https://discord.com/api/v10/applications/{cid}/rpc",
+                                         headers={"User-Agent": "agent-rpc"})
+            with urllib.request.urlopen(req, timeout=5) as r:
+                h = json.load(r).get("icon")
+            _ICONS[cid] = h and f"https://cdn.discordapp.com/app-icons/{cid}/{h}.png?size=512"
+        except (OSError, ValueError):
+            return None  # retry on the next state change
+    return _ICONS[cid]
+
+
+def activity_for(state, cid):
+    kind, start, details = state
+    act = {"timestamps": {"start": start}}
+    icon = app_icon_url(cid)
+    if icon:
+        act["assets"] = {"large_image": icon, "large_text": LABEL[kind]}
+    if details:
+        act["details"] = details
+    return act
+
+
+def run():
+    conf = json.load(open(CONF))
+    ids = conf["client_ids"]
+    picker, dc, shown = Picker(), Discord(), "init"
+    while True:
+        try:
+            state = picker.pick()
+            key = state and (state[0], state[2])
+            if key != shown or (state and dc.sock is None):
+                if state is None:
+                    if dc.sock:
+                        dc.set_activity(None)
+                    dc.close()
+                    log("clear")
+                else:
+                    dc.connect(ids[state[0]])
+                    payload = dc.set_activity(activity_for(state, ids[state[0]]))
+                    log(f"app={LABEL[state[0]]} payload={json.dumps(payload['args']['activity'])}")
+                shown = key
+        except (OSError, ConnectionError, ValueError) as e:
+            dc.close()
+            if shown != "error":  # log once per error streak
+                log(f"error {type(e).__name__}: {e}")
+            shown = "error"
+        time.sleep(POLL)
+
+
+def hook(event):
+    try:
+        data = json.load(sys.stdin)
+    except ValueError:
+        data = {}
+    key = str(data.get("agent_id") or data.get("subagent_id") or data.get("tool_use_id") or "")
+    os.makedirs(SUBDIR, exist_ok=True)
+    if event == "start":
+        owner, pid = 0, os.getppid()  # walk up to the claude process that owns this hook
+        for _ in range(16):
+            try:
+                with open(f"/proc/{pid}/stat") as f:
+                    st = f.read()
+            except OSError:
+                break
+            if st[st.index("(") + 1:st.rindex(")")] == "claude":
+                owner = pid
+                break
+            pid = int(st[st.rindex(")") + 2:].split()[1])
+        name = key or uuid.uuid4().hex
+        with open(os.path.join(SUBDIR, name.replace("/", "_")), "w") as f:
+            f.write(str(owner))
+    elif key:
+        try:
+            os.unlink(os.path.join(SUBDIR, key.replace("/", "_")))
+        except FileNotFoundError:
+            pass
+    else:  # no id to pair on: drop the oldest marker
+        files = sorted((os.path.getmtime(os.path.join(SUBDIR, f)), f) for f in os.listdir(SUBDIR))
+        if files:
+            os.unlink(os.path.join(SUBDIR, files[0][1]))
+
+
+def status():
+    s = Picker().pick()
+    print("none (activity cleared)" if s is None else
+          f"{LABEL[s[0]]}" + (f" [{s[2]}]" if s[2] else "") + f" since {time.strftime('%T', time.localtime(s[1]))}")
+    print(f"native subagent markers: {native_subagents()}")
+
+
+if __name__ == "__main__":
+    cmd = sys.argv[1] if len(sys.argv) > 1 else "status"
+    if cmd == "run":
+        run()
+    elif cmd == "hook" and len(sys.argv) > 2:
+        hook(sys.argv[2])
+    elif cmd == "status":
+        status()
+    else:
+        print(__doc__)
